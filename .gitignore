@@ -1,0 +1,18 @@
+# Local Python environment
+signenv/
+venv/
+.venv/
+
+# Python cache and build files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local OS and editor files
+.DS_Store
+.vscode/
+.idea/
+
+# Logs and temporary files
+*.log
+*.tmp
