@@ -1,228 +1,224 @@
-import cv2
 import json
 import os
-import numpy as np
 import sys
 import time
-sys.path.append('..')
-from utils.helpers import create_hand_landmarker, detect_hands_only, draw_landmarks, extract_hand_keypoints
+import cv2
+import numpy as np
 from tensorflow.keras.models import load_model
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-# ---- Load model + label map ----
-model = load_model(os.path.join(BASE_DIR, '..', 'models', 'sign_model.keras'))
-
-with open(os.path.join(BASE_DIR, '..', 'models', 'label_map.json'), 'r') as f:
-    label_map = json.load(f)
-
-idx_to_word = {v: k for k, v in label_map.items()}
+from utils.helpers import (
+    FRAMES_PER_SEQUENCE,
+    HAND_LANDMARKER_PATH,
+    LABEL_MAP_PATH,
+    MODEL_META_PATH,
+    MODEL_PATH,
+    MonotonicTimestamp,
+    create_hand_landmarker,
+    detect_hands_only,
+    draw_landmarks,
+    extract_hand_keypoints,
+    transform_sequence,
+)
+from utils.ui import (
+    AA,
+    FONT,
+    GREEN,
+    GREY,
+    WHITE,
+    glass_panel,
+    wrap_text,
+)
 
 # ---- Config ----
-SEQUENCE_LENGTH = 30
-CONFIDENCE_THRESHOLD = 0.7
+SEQUENCE_LENGTH = FRAMES_PER_SEQUENCE
+CONFIDENCE_THRESHOLD = 0.70
+STABLE_FRAMES_REQUIRED = 5
+NO_HAND_CLEAR_FRAMES = 10      # clear rolling sequence after N frames with no hand
+RELEASE_FRAMES_TO_REPEAT = 6   # allow signing the same word again after brief release
 SENTENCE_MAX = 60
 
 # ---- UI layout ----
-MARGIN = 20      # gap between panels and screen edge
-PADDING = 22     # gap between panel edge and its content
-RADIUS = 22      # corner roundness
-
-sequence = []
-sentence = []
-last_prediction = None
-stable_count = 0
-predicted_word = None
-confidence = 0.0
-
-prev_time = time.time()
-fps = 0.0
-
-cap = cv2.VideoCapture(0)
-hand_landmarker = create_hand_landmarker('../models/hand_landmarker.task')
-frame_timestamp = 0
+MARGIN = 20
+PADDING = 22
+RADIUS = 22
 
 
-# ---------------- UI helpers ----------------
-def rounded_mask(h, w, x, y, rw, rh, r):
-    """Anti-aliased rounded rectangle mask (uint8, 0-255)."""
-    m = np.zeros((h, w), np.uint8)
-    cv2.rectangle(m, (x + r, y), (x + rw - r, y + rh), 255, -1)
-    cv2.rectangle(m, (x, y + r), (x + rw, y + rh - r), 255, -1)
-    for cx, cy in [(x + r, y + r), (x + rw - r, y + r),
-                   (x + r, y + rh - r), (x + rw - r, y + rh - r)]:
-        cv2.circle(m, (cx, cy), r, 255, -1, cv2.LINE_AA)
-    return m
+def load_model_metadata():
+    if os.path.exists(MODEL_META_PATH):
+        with open(MODEL_META_PATH, 'r') as f:
+            meta = json.load(f)
+        return meta.get('feature_mode', 'raw')
+    print("WARNING: model_meta.json not found — assuming legacy 'raw' feature mode.")
+    return 'raw'
 
 
-def glass_panel(img, x, y, w, h, r=RADIUS):
-    """Floating frosted-glass panel: shadow + blurred backdrop + tint + border."""
-    H, W = img.shape[:2]
-    x, y = max(x, 0), max(y, 0)
-    w, h = min(w, W - x), min(h, H - y)
+def main():
+    model = load_model(MODEL_PATH)
+    feature_mode = load_model_metadata()
 
-    # 1) Grab backdrop BEFORE the shadow so the glass isn't darkened by it
-    backdrop = img[y:y + h, x:x + w].copy()
+    with open(LABEL_MAP_PATH, 'r') as f:
+        label_map = json.load(f)
+    idx_to_word = {v: k for k, v in label_map.items()}
+    print(f"Loaded model ({len(idx_to_word)} classes, feature_mode='{feature_mode}')")
 
-    # 2) Soft drop shadow (slightly offset downward)
-    pad = 40
-    rx0, ry0 = max(x - pad, 0), max(y - pad, 0)
-    rx1, ry1 = min(x + w + pad, W), min(y + h + pad, H)
-    roi = img[ry0:ry1, rx0:rx1]
-    sm = rounded_mask(ry1 - ry0, rx1 - rx0, x - rx0, y - ry0 + 8, w, h, r)
-    sm = cv2.GaussianBlur(sm, (0, 0), 14).astype(np.float32) / 255.0 * 0.45
-    roi[:] = (roi.astype(np.float32) * (1 - sm[..., None])).astype(np.uint8)
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open webcam (index 0).")
 
-    # 3) Frosted backdrop (blur at low-res for speed)
-    small = cv2.resize(backdrop, (max(w // 6, 1), max(h // 6, 1)))
-    small = cv2.GaussianBlur(small, (0, 0), 3)
-    blurred = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    hand_landmarker = create_hand_landmarker(HAND_LANDMARKER_PATH)
+    timestamps = MonotonicTimestamp()
 
-    # 4) Tint + vertical sheen (lighter at top, like light hitting glass)
-    sheen = np.linspace(0.16, 0.03, h, dtype=np.float32)[:, None, None] * 255
-    glass = blurred * 0.70 + 40 * 0.30 + sheen
+    sequence = []
+    sentence = []
+    last_prediction = None
+    stable_count = 0
+    committed_word = None
+    no_hand_frames = 0
+    release_frames = 0
 
-    # 5) Composite through rounded mask
-    pm = rounded_mask(h, w, 0, 0, w - 1, h - 1, r)
-    alpha = (cv2.GaussianBlur(pm, (3, 3), 0).astype(np.float32) / 255.0)[..., None]
-    dest = img[y:y + h, x:x + w]
-    dest[:] = np.clip(glass * alpha + dest.astype(np.float32) * (1 - alpha), 0, 255).astype(np.uint8)
+    prev_time = time.time()
+    fps = 0.0
 
-    # 6) Thin bright border
-    cnts, _ = cv2.findContours(pm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    bm = np.zeros((h, w), np.uint8)
-    cv2.polylines(bm, cnts, True, 255, 1, cv2.LINE_AA)
-    b = (bm.astype(np.float32) / 255.0 * 0.45)[..., None]
-    dest[:] = (dest.astype(np.float32) * (1 - b) + 255 * b).astype(np.uint8)
+    try:
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frame = cv2.flip(frame, 1)
 
+            curr_time = time.time()
+            fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-6))
+            prev_time = curr_time
 
-def wrap_text(text, font, scale, thickness, max_width):
-    """Split text into lines that fit inside max_width."""
-    lines, current = [], ""
-    for word in text.split():
-        test = f"{current} {word}".strip()
-        if cv2.getTextSize(test, font, scale, thickness)[0][0] <= max_width:
-            current = test
-        else:
-            if current:
-                lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return lines
+            hand_result = detect_hands_only(frame, hand_landmarker, timestamps.next_ms())
+            draw_landmarks(frame, hand_result)
+            hand_detected = bool(hand_result.hand_landmarks)
 
+            predicted_word = None
+            confidence = 0.0
 
-FONT = cv2.FONT_HERSHEY_SIMPLEX
+            if hand_detected:
+                no_hand_frames = 0
+                keypoints = extract_hand_keypoints(hand_result)
+                sequence.append(keypoints)
+                sequence = sequence[-SEQUENCE_LENGTH:]
 
-while cap.isOpened():
-    ret, frame = cap.read()
-    if not ret:
-        break
-    frame = cv2.flip(frame, 1)
-    frame_timestamp += 1
+                if len(sequence) == SEQUENCE_LENGTH:
+                    features = transform_sequence(np.array(sequence, dtype=np.float32), feature_mode=feature_mode)
+                    input_data = np.expand_dims(features, axis=0)
+                    res = model(input_data, training=False).numpy()[0]
+                    predicted_idx = int(np.argmax(res))
+                    confidence = float(res[predicted_idx])
 
-    curr_time = time.time()
-    fps = 0.9 * fps + 0.1 * (1.0 / max(curr_time - prev_time, 1e-6))
-    prev_time = curr_time
+                    if confidence >= CONFIDENCE_THRESHOLD:
+                        predicted_word = idx_to_word[predicted_idx]
+                        release_frames = 0
 
-    hand_result = detect_hands_only(frame, hand_landmarker, frame_timestamp)
-    draw_landmarks(frame, hand_result)
+                        if predicted_word == last_prediction:
+                            stable_count += 1
+                        else:
+                            stable_count = 1
+                            last_prediction = predicted_word
 
-    hand_detected = bool(hand_result.hand_landmarks)
-
-    keypoints = extract_hand_keypoints(hand_result)
-    sequence.append(keypoints)
-    sequence = sequence[-SEQUENCE_LENGTH:]
-
-    # Prediction - run every frame for smooth updates
-    predicted_word = None
-    confidence = 0.0
-    if len(sequence) == SEQUENCE_LENGTH:
-        input_data = np.expand_dims(sequence, axis=0)
-        res = model.predict(input_data, verbose=0)[0]
-        predicted_idx = np.argmax(res)
-        confidence = res[predicted_idx]
-
-        if confidence > CONFIDENCE_THRESHOLD:
-            predicted_word = idx_to_word[predicted_idx]
-
-            if predicted_word == last_prediction:
-                stable_count += 1
+                        if stable_count >= STABLE_FRAMES_REQUIRED and predicted_word != committed_word:
+                            sentence.append(predicted_word)
+                            sentence = sentence[-SENTENCE_MAX:]
+                            committed_word = predicted_word
+                    else:
+                        # Reset stability cleanly whenever confidence drops
+                        last_prediction = None
+                        stable_count = 0
+                        release_frames += 1
+                        if release_frames >= RELEASE_FRAMES_TO_REPEAT:
+                            committed_word = None
             else:
-                stable_count = 1
-                last_prediction = predicted_word
+                no_hand_frames += 1
+                last_prediction = None
+                stable_count = 0
+                release_frames += 1
+                if release_frames >= RELEASE_FRAMES_TO_REPEAT:
+                    committed_word = None
+                if no_hand_frames >= NO_HAND_CLEAR_FRAMES:
+                    sequence.clear()
 
-            if stable_count >= 5 and (len(sentence) == 0 or sentence[-1] != predicted_word):
-                sentence.append(predicted_word)
-                sentence = sentence[-SENTENCE_MAX:]
+            # ---------------- Draw UI ----------------
+            h, w, _ = frame.shape
 
-    # ---------------- Draw UI ----------------
-    h, w, _ = frame.shape
+            left_x, left_y = MARGIN, MARGIN
+            left_w, left_h = 330, h - 2 * MARGIN
 
-    # Floating panel geometry
-    left_x, left_y = MARGIN, MARGIN
-    left_w, left_h = 330, h - 2 * MARGIN
+            top_x, top_y = left_x + left_w + MARGIN, MARGIN
+            top_w, top_h = min(420, w - top_x - MARGIN), 110
 
-    top_x, top_y = left_x + left_w + MARGIN, MARGIN
-    top_w, top_h = min(420, w - top_x - MARGIN), 110
+            glass_panel(frame, left_x, left_y, left_w, left_h, r=RADIUS, shadow_pad=40, shadow_alpha=0.45, sheen_top=0.16)
+            glass_panel(frame, top_x, top_y, top_w, top_h, r=RADIUS, shadow_pad=40, shadow_alpha=0.45, sheen_top=0.16)
 
-    glass_panel(frame, left_x, left_y, left_w, left_h)
-    glass_panel(frame, top_x, top_y, top_w, top_h)
+            # ---- Left panel: sentence ----
+            tx = left_x + PADDING
+            cv2.putText(frame, "SENTENCE", (tx, left_y + PADDING + 14), FONT, 0.55, (200, 200, 200), 1, AA)
 
-    # ---- Left panel: sentence fills row by row ----
-    tx = left_x + PADDING
-    cv2.putText(frame, "SENTENCE", (tx, left_y + PADDING + 14),
-                FONT, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
+            line_h = 38
+            text_top = left_y + PADDING + 60
+            max_text_w = left_w - 2 * PADDING
+            max_lines = max(1, (left_y + left_h - PADDING - text_top) // line_h + 1)
 
-    LINE_H = 38
-    text_top = left_y + PADDING + 60
-    max_text_w = left_w - 2 * PADDING
-    max_lines = max(1, (left_y + left_h - PADDING - text_top) // LINE_H + 1)
+            lines = wrap_text(' '.join(sentence), FONT, 0.9, 2, max_text_w)
+            while len(lines) > max_lines and sentence:
+                sentence.pop(0)
+                lines = wrap_text(' '.join(sentence), FONT, 0.9, 2, max_text_w)
 
-    lines = wrap_text(' '.join(sentence), FONT, 0.9, 2, max_text_w)
-    # Panel full -> drop the oldest words so the newest always stays visible
-    while len(lines) > max_lines and sentence:
-        sentence.pop(0)
-        lines = wrap_text(' '.join(sentence), FONT, 0.9, 2, max_text_w)
+            for i, line in enumerate(lines):
+                cv2.putText(frame, line, (tx, text_top + i * line_h), FONT, 0.9, WHITE, 2, AA)
 
-    for i, line in enumerate(lines):
-        cv2.putText(frame, line, (tx, text_top + i * LINE_H),
-                    FONT, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+            # ---- Top panel: word + percentage + confidence bar ----
+            px = top_x + PADDING
+            if predicted_word:
+                cv2.putText(frame, predicted_word.upper(), (px, top_y + 55), FONT, 1.4, GREEN, 3, AA)
 
-    # ---- Top panel: word + percentage + confidence bar ----
-    px = top_x + PADDING
-    if predicted_word:
-        cv2.putText(frame, predicted_word.upper(), (px, top_y + 55),
-                    FONT, 1.4, (0, 255, 128), 3, cv2.LINE_AA)
+                pct_text = f"{confidence * 100:.0f}%"
+                (pw, _), _ = cv2.getTextSize(pct_text, FONT, 0.9, 2)
+                cv2.putText(frame, pct_text, (top_x + top_w - PADDING - pw, top_y + 55), FONT, 0.9, WHITE, 2, AA)
 
-        # Percentage, right-aligned inside the panel
-        pct_text = f"{confidence * 100:.0f}%"
-        (pw, _), _ = cv2.getTextSize(pct_text, FONT, 0.9, 2)
-        cv2.putText(frame, pct_text, (top_x + top_w - PADDING - pw, top_y + 55),
-                    FONT, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+                bar_x0, bar_x1 = px, top_x + top_w - PADDING
+                bar_y = top_y + 68
+                cv2.line(frame, (bar_x0, bar_y), (bar_x1, bar_y), (90, 90, 90), 4, AA)
+                fill_x = int(bar_x0 + (bar_x1 - bar_x0) * confidence)
+                cv2.line(frame, (bar_x0, bar_y), (fill_x, bar_y), GREEN, 4, AA)
+            else:
+                cv2.putText(frame, "WAITING...", (px, top_y + 55), FONT, 1.0, GREY, 2, AA)
 
-        # Confidence bar
-        bar_x0, bar_x1 = px, top_x + top_w - PADDING
-        bar_y = top_y + 68
-        cv2.line(frame, (bar_x0, bar_y), (bar_x1, bar_y), (90, 90, 90), 4, cv2.LINE_AA)
-        fill_x = int(bar_x0 + (bar_x1 - bar_x0) * float(confidence))
-        cv2.line(frame, (bar_x0, bar_y), (fill_x, bar_y), (0, 255, 128), 4, cv2.LINE_AA)
-    else:
-        cv2.putText(frame, "WAITING...", (px, top_y + 55),
-                    FONT, 1.0, (190, 190, 190), 2, cv2.LINE_AA)
-
-    cv2.putText(frame, f"FPS: {fps:.0f}  |  Hands: {'YES' if hand_detected else 'NO'}",
+            cv2.putText(
+                frame,
+                f"FPS: {fps:.0f}  |  Hands: {'YES' if hand_detected else 'NO'}  |  C: Clear  Q: Quit",
                 (px, top_y + top_h - PADDING + 6),
-                FONT, 0.5, (210, 210, 210), 1, cv2.LINE_AA)
+                FONT,
+                0.45,
+                (210, 210, 210),
+                1,
+                AA,
+            )
 
-    cv2.imshow('Sign Language Recognition', frame)
+            cv2.imshow('Sign Language Recognition', frame)
 
-    # ---- Keys: q = quit, c = clear sentence ----
-    key = cv2.waitKey(1) & 0xFF
-    if key == ord('q'):
-        break
-    elif key == ord('c'):
-        sentence.clear()
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                break
+            elif key == ord('c'):
+                sentence.clear()
+                sequence.clear()
+                last_prediction = None
+                stable_count = 0
+                committed_word = None
+                release_frames = 0
+    finally:
+        hand_landmarker.close()
+        cap.release()
+        cv2.destroyAllWindows()
 
-cap.release()
-cv2.destroyAllWindows()
+
+if __name__ == '__main__':
+    main()

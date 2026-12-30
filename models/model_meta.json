@@ -1,0 +1,15 @@
+{
+  "feature_mode": "normalized_vel",
+  "frames_per_sequence": 30,
+  "feature_dim": 132,
+  "num_classes": 11,
+  "train_samples": 461,
+  "val_samples": 99,
+  "test_samples": 99,
+  "aug_copies": 1,
+  "val_accuracy": 1.0,
+  "test_accuracy": 1.0,
+  "epochs_run": 71,
+  "seed": 42,
+  "trained_at": "2026-12-30T22:46:45"
+}
